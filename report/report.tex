@@ -10,35 +10,59 @@
 \setmainfont{Times New Roman}[Ligatures=TeX]
 \usepackage{graphicx}
 \usepackage{amsmath,amssymb}
+\usepackage{array}
 \usepackage{booktabs}
+\usepackage{xcolor}
 \usepackage{url}
 \usepackage[hidelinks]{hyperref}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc}
+
+% Allow the model identifier to break naturally in the narrow IEEE columns.
+\newcommand{\modelname}{\url{sentence-transformers/all-MiniLM-L6-v2}}
 
 \pagestyle{plain}
 
-\title{An API Security and Anomaly Detection Gateway for\\
-Controlled Request Evaluation}
+\title{An API Security and Anomaly Detection Gateway for Controlled Request Evaluation}
 
-\author{\IEEEauthorblockN{Student One, Student Two, and Student Three}
-\IEEEauthorblockA{Department of Computer Science\\
-University Name\\
-City, State, USA\\
-\{student.one, student.two, student.three\}@university.edu}}
+\author{\IEEEauthorblockN{Apoorva Pramod Mahajan, Sameer Baheti, and Shruti Andhale}
+\IEEEauthorblockA{Department of Computer Engineering\\
+San José State University\\
+San Jose, California, USA\\
+\{apoorvapramod.mahajan, sameer.baheti, shruti.andhale\}@sjsu.edu}}
 
 \begin{document}
 \maketitle
 \thispagestyle{plain}
 
 \begin{abstract}
-This paper presents a placeholder description of an API security and anomaly
-detection gateway. The gateway evaluates requests before they reach a protected
-application, combines deterministic rules with an extensible anomaly-detector
-interface, and records sanitized audit events. The report is intentionally
-formatted as an IEEE-style student submission and contains placeholder prose
-that can be replaced with project-specific results. The proposed architecture
-separates transport, normalization, detection, decision policy, and persistence
-so that each concern can be tested independently. Evaluation is described using
-latency percentiles, throughput, and confusion-matrix measures.
+Detecting anomalous application programming interface traffic is challenging
+when an attack does not match a known violation or previously defined attack
+pattern. It becomes crucial to consider a hybrid approach to detect such
+deviations which are non-deterministic. In this paper, we have implemented a
+hybrid API security gateway, in which the anomaly detector combines rule-based
+validation with machine-learning-based anomaly detection. The rule-based
+approach helps identify known violations, such as malformed requests and SQL
+injection. The machine-learning component detects behavioral anomalies in the
+API traffic. An aggregated traffic window is processed by the model to
+identify the behavioral patterns. The traffic window is represented using two
+complementary feature representations: numerical and semantic. The numerical
+representation consists of parameters that can be quantified, such as request
+volume, response size, error rate, etc. The sanitized summary of the traffic
+is transformed into a semantic embedding using a sentence-transformer; this
+provides context information to the ML model. At the next stage the
+behavioral and semantic Isolation Forest models generate separate scores that
+are combined using a semantic weight and a threshold selected from validation
+data. The user profile also plays a vital role as each profile has a separate
+behavioral model. The system supports three profiles: consumer, employee and
+service, which are considered different as each profile has its own normal
+behavior. The evaluation was performed using controlled synthetic traffic
+containing normal and anomalous API windows. The model achieved an accuracy of
+93.33\%, 91.14\% precision, 96.00\% recall and 93.51\% F1-score. The results
+demonstrate that the gateway can detect several types of abnormal API
+behavior. The performance needs to be evaluated further with realistic
+traffic data. With the current results we have a baseline for future
+evaluation.
 \end{abstract}
 
 \begin{IEEEkeywords} % see rules for alphabetical order, quantity of words, etc.
@@ -47,204 +71,756 @@ security evaluation
 \end{IEEEkeywords}
 
 \section{Introduction}
-Application programming interfaces are a primary boundary between clients and
-modern services. A request that is syntactically valid may still violate an
-endpoint policy, contain suspicious input, or exhibit behavior inconsistent
-with normal traffic. This project investigates a defensive gateway that creates
-an explicit decision before forwarding traffic to a protected API.
+APIs are a primary interface between the client and the server side. Since
+they expose the application data through continuously accessible channels, it
+is crucial to protect them from blatant attacks and other attacks in disguise
+\cite{owaspapi,stallings2020}.
 
-The motivating idea is simple: a gateway should make security decisions using
-a bounded and normalized representation of a request. It should also explain
-the decision sufficiently for operators to investigate it, while avoiding the
-storage of credentials and complete payloads. This concern is consistent with
-the principle of minimizing sensitive data in operational systems
-\cite{nist80053,owaspapi}. Prior work also emphasizes that machine-learning
-intrusion detection must account for the differences between controlled
-datasets and real operational traffic \cite{sommer2010outside}, while general
-security practice provides the broader context for confidentiality and
-integrity controls \cite{stallings2020}.
+There are cyberattacks happening all the time. One such recent example is the
+Cisco attack from December 2025. It targeted a subset of their Secure Email
+Gateway and Web Manager appliances that were exposed to the internet via
+ports. The Cisco team identified vulnerabilities and described attacks to the
+public against their security-management interface
+\cite{cisco2025attack}. Nevertheless, this paper does not reproduce that
+debacle; it introduces a firewall/gateway that can be particularly useful in
+preventing such future attacks by inspecting all API requests before they
+reach the protected services, and policing a decision as to whether the
+request has to be blocked, passed, or needs additional review; where the last
+case requires human intervention, maybe post-midnight, unfortunately for some
+urgent requests.
 
-The remainder of this paper is a report template with placeholder text. The
-architecture is presented in Section II, the request-processing design in
-Section III, the evaluation approach in Section IV, and limitations and future
-work in Sections V and VI.
+This project is basically an API security gateway that combines deterministic,
+rule-based regex rules with a machine learning model, where the former
+identifies attacks such as SQL injection, cross-site scripting (XSS) attempts,
+and path traversals, while the latter identifies aggregated traffic behavior,
+including request volume, failed login attempts, route activity, response size,
+and error rate. A decision policy set by the authors then produces an allow,
+block, or review outcome.
+
+The gateway also reduces the amount of stored request data. It uses a
+normalized representation of the data for detection purposes rather than
+retaining sensitive information. This facilitates the investigation of
+security while minimizing unnecessary exposure of credentials. The system is
+evaluated with simulated traffic rather than real data to establish a baseline
+that, in principle, matches real-world payloads.
+
+The main contributions of this work are the integration of rule-based
+(deterministic) and machine-learning-based (semantic and behavioral) detection
+in one gateway pipeline, the use of sanitized traffic
+payloads for anomaly scoring, and the logging of explainable
+security decisions for review on an interactive dashboard.
 
 \section{System Architecture}
-The gateway is organized as a modular monolith. A single deployable service
-contains interfaces between ingress, normalization, detector implementations,
-decision policy, and audit persistence. This arrangement reduces deployment
-complexity while preserving boundaries that can later support separate
-components. Figure~\ref{fig:pipeline} summarizes the intended data flow.
+Fig. 1 illustrates the architecture of the API Security Gateway. The API
+security Gateway is placed between client and enterprise software applications
+to inspect the requests and avoid malicious attacks before they reach the
+application. The client sends a request to the API gateway, the request
+processing layer receives it and performs the authentication, validation and
+normalization operations. Normalization produces consistent format by
+analyzing the request format and filtering out selective data.
 
 \begin{figure}[!t]
 \centering
-\fbox{\begin{minipage}{0.94\columnwidth}
-\centering
-\small
-Client $\rightarrow$ Ingress $\rightarrow$ Validation $\rightarrow$
-Normalization $\rightarrow$ Detectors $\rightarrow$ Policy\\[2pt]
-\hfill $\searrow$ allow $\rightarrow$ Protected API\\
-\hfill $\searrow$ block $\rightarrow$ Safe error\\
-\hfill $\searrow$ audit event $\rightarrow$ PostgreSQL
-\end{minipage}}
-\caption{Conceptual request-processing pipeline.}
+\includegraphics[width=\columnwidth]{figures/api-security-detection-pipeline-cropped.pdf}
+\caption{Architecture of the API security and anomaly detection gateway.}
 \label{fig:pipeline}
 \end{figure}
 
-The ingress layer assigns a request identifier, applies transport limits, and
-returns consistent status codes. Authentication and schema validation occur
-before forwarding. The normalizer converts framework-specific data into an
-internal record containing the method, route template, identity metadata,
-selected header attributes, query metadata, and a bounded body representation.
-Secrets are removed before detector or audit code receives the record.
+Two complementary detection methods are used in API Security Gateway. The
+rule detector checks for the known attack patterns like SQL injection,
+cross-site scripting and traversal. Rule based detectors can quickly identify
+known signatures and produce quick decisions. SQL injection attacks can allow
+untrusted input to modify database queries and cross-site scripting can cause
+untrusted content to execute in a user's browser. Primarily requests go to
+rule-detector; if a rule matches, it immediately blocks requests. If no rule
+matches, then the request is forwarded to the machine-learning detector.
+Hugging Face-based processing and the Isolation Forest model are used to
+identify unusual requests. Isolation Forest detects malicious requests by isolating unusual
+data points. We decided to go with Isolation Forest as it was effectively
+detecting limited attack data rather than every data point. Unusual traffic
+behavior that differs from the normal behavior is flagged and processed. In
+this block behavioral information such as request volume, failed logins, route
+activity, and response characteristics can be used to identify unusual API
+traffic.
 
-For a direct-quotation example, NIST describes minimization as processing
-personally identifiable information that is “directly relevant and necessary
-to accomplish an authorized purpose” \cite[p.~33]{nist80053}. Replace this
-example with a verified quotation and page number when the final sources are
-selected.
+Rule based detector and ML detector results are combined and based on the
+detected risk percentage analyzed by decision policy, the decision is taken.
+The request receives one of three outcomes: allow, block, or review. Safe
+requests are allowed to continue to the protected APIs. The requests that
+match known malicious patterns are blocked by the rule-detector. Suspicious
+requests that require additional investigation are sent for further review.
+It provides a realistic relation between automated enforcement and security
+intervention.
 
-The detector pipeline provides two complementary paths. Deterministic rules
-recognize known malformed inputs and policy violations. An adapter interface
-allows a statistical or machine-learning detector to return a score,
-threshold, model version, and classification without coupling the transport
-layer to a particular framework. The policy layer combines these results into
-an explicit \textit{allow}, \textit{block}, or future \textit{review} decision.
+Sanitized event data contains information such as request route, decision,
+detector result, risk level, timestamp and latency. This data is created by
+the Audit writer and fed to the gateway to publish the audit and monitoring
+path. These events are recorded and stored in the PostgreSQL database and
+provide consistent data for audit records. The security dashboard then
+presents request activity, blocked requests, anomalies, incidents, risk
+levels, and response latency in one centralized view. Docker is used to
+package and run the gateway services and supporting components in a consistent
+environment. Hence the API security gateway architecture combines request
+inspection, hybrid detection, explainable decisions, audit logging, and
+monitoring components to enhance security.
 
-\section{Request Processing and Data Protection}
-The processing sequence is designed to make the security boundary observable.
-First, the gateway receives a request and assigns a monotonic start time. Next,
-it authenticates the caller and validates endpoint-specific fields. Requests
-that fail validation are rejected before reaching a protected service. The
-normalizer then creates a bounded record for the detection pipeline. This
-record is intentionally smaller than the original request.
+Multiple trust boundaries are created to control external and internal
+components communication. There are different types of boundaries between
+client and gateway, gateway and database. The external boundary between client
+and server is untrusted, which means it needs to be authenticated and
+validated to check for the malicious requests. Authentication and request
+security analysis is done before the request is proceeded further. The
+communication between gateway and protected APIs are treated as secured
+boundary, each request coming through gateway and reaching API are validated
+and allowed after double security analysis such as rule based detection and
+machine learning detection. The API to the database boundary is a trusted
+boundary as each request goes through a normalization process to remove
+sensitive data and security analysis to get a clearance on a safe request.
+Docker also creates a boundary by separating the gateway, database, API’s and
+other supporting services from the host system by partitioning and
+containerizing the components. The Docker boundary reduces the impact of a
+single point of failure and minimizes downtime if any component requires an
+update.
 
-An audit event stores the request identifier, timestamp, method, route
-template, decision, downstream status, detector classification, reason code,
-bounded latency, and an optional irreversible correlation identifier. It does
-not store authorization headers, cookies, passwords, API keys, access tokens,
-complete request bodies, or raw uploaded files. These choices reduce the
-consequences of an audit-store compromise and support privacy-aware operations
-\cite{nistprivacy}.
+
+\section{Related Work and Existing Security Solutions}
+As communicating media between clients, services and databases, Application
+programming interfaces (APIs) are a crucial component of Enterprise systems.
+This essentially makes them vulnerable to numerous cyber attacks. It
+primarily includes the most common type -SQL Injection attacks. SQL statements
+are included into the API inputs to access the database to modify, delete and
+manipulate the confidential records. Secondly Cross-site scripting (XSS),
+malicious scripts injected through the API inputs interfere with and trigger
+malicious activity in the user's browser. The third pattern is that attackers use
+previously leaked/hacked data as it is or with some combinations to gain
+access to the system, known as credential stuffing. This can result in
+tremendous loss if the attacker targets the financial data and institutes.
+Lastly, the API abuse which can occur in several forms such as sending
+excessive requests, scraping data automatically and repeated login attempts to
+guess the user credential. These activities slow down services consuming
+unnecessary computing resources and increase operational costs. The study of
+frequency, context and behavioral pattern of these requests opens up a wider
+perspective for potential risk.
+
+In traditional Web Application Firewalls (WAFs) signature and rule based
+identification is used to filter the malicious requests. A reference database
+of known attacks is created because of common expressions, malicious keywords
+and selected protocol rules. These rules flag SQL commands detecting SQL
+syntax, script tags with special characters and directory path. Rule based
+detection mechanism compares the incoming traffic against this database and
+prepares a decision to block the requests before they reach the secured API.
+
+A rule based authentication system reduces the operation time of the request
+by comparing against the database. The incident response team gets an edge to
+respond to attack and release the patch to fix the vulnerability. However,
+rule based detection is less effective in new or unknown attacks. Blocked
+requests pattern reveals the rule pattern, and attackers may evade it simply
+by making some changes in request traffic. Also maintaining the massive rule
+database becomes time consuming and costly to manage over the period. The
+machine-learning component splits the request and sanitizes the data to select a few
+characteristics for pattern study. As more requests are processed, the model
+identifies the pattern based on incoming request volume, endpoint patterns and
+frequency. This behavior focused model creates a typical API activity profile
+using this data. Sometimes legitimate user activity resembles suspicious
+behavior causing the model to block it. Therefore, selection of accurate
+threshold becomes essential, and it requires numerous permutation and
+combinations. A high threshold can block normal user requests; on the other
+hand, a threshold that is too low might allow malicious requests to reach the
+API endpoints. Machine learning based models require additional computation
+resources and practical dataset to stay accurate.
+
+\begin{table*}[!t]
+\caption{Comparison of Rule-Based and Machine-Learning Detectors}
+\label{tab:solution-comparison}
+\centering
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{@{}p{0.18\textwidth}p{0.32\textwidth}p{0.36\textwidth}@{}}
+\toprule
+Property & Rule-based detector & ML detector \\
+\midrule
+Input & Path, query, body & Aggregated traffic features \\
+Purpose & Known attack signatures & Unusual behavior \\
+Latency & Lower & Higher \\
+Explainability & High & Score-based \\
+Current outcome & Block or allow & Review or allow \\
+Main weakness & Pattern evasion & False positives or missed anomalies \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Rule based detection proved to be efficient against known attacks and machine
+learning detection proved to be effective in understanding pattern and
+structure which is useful with unknown attacks. Our API security gateway
+mainly focuses on these two methods, but their decision can be inconsistent
+with continuously changing attack patterns. Machine learning model trained on
+large practical dataset along with all known vulnerabilities inclusive library
+will provide a strong interface to protect the APIs from cyber threats. This
+provides a realistic foundation for security teams to study the malicious
+attacks in this AI era. Table~\ref{tab:solution-comparison} summarizes the
+differences between the rule-based and machine-learning detectors.
+
+\section{Hugging Face Anomaly Detection Approach}
+The rule-based approach is a good fit for known patterns such as SQL injection,
+malformed requests, and cross-site scripting. However, static rules are less
+effective at recognizing anomalous behavioral differences in API requests.
+Machine learning can identify patterns such as a high volume of requests,
+repeated login failures, route scanning, unusual response sizes, suspicious
+behavior, and changes in location. In the current prototype, the gateway
+first checks for a rule-based violation. Only if there is no match does it
+check for anomalous behavior using the machine-learning component.
+
+\subsection{Traffic Windows and Features}
+The detector receives a traffic window rather than processing one request at a
+time. A traffic window is an aggregated summary of API requests observed over
+a time interval. This helps identify behavioral patterns during that interval.
+The current prototype uses a synthetically generated traffic-window object,
+while a production implementation would use an aggregator to collect this
+data over time and extract the same information.
+
+The features include the HTTP method, route, requests per minute, failed
+logins per minute, number of unique routes, average request size, average
+response size, error rate, client profile, hour of day, session age, number of
+new routes, and whether the client location changed. These features represent
+signals such as automation, credential abuse, route scanning, data export,
+probing, and unusual endpoint exploration.
+
+\subsection{Two Feature Representations}
+The traffic window is converted into two representations of API traffic. The
+first is a numerical vector representing traffic behavior. It includes
+request frequency, error rate, response size, and other quantitative features.
+The second is a sanitized text summary containing the client profile, HTTP
+method, route, hour of day, location changes, and new-route status. The
+\modelname{} model generates a
+384-dimensional semantic embedding of the traffic context
+\cite{reimers2019sentencebert,hfminilm}. These representations answer two
+questions: how is the data behaving, and in what context is it behaving that
+way? They are processed separately by the detection component, as shown in
+Fig.~\ref{fig:feature-scoring}.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{figures/feature-scoring.pdf}
+\caption{Feature extraction and model scoring pipeline.}
+\label{fig:feature-scoring}
+\end{figure*}
+
+\subsection{Numeric Feature Transformation}
+Before the numeric features are passed to the behavioral Isolation Forest, they
+are converted into a fixed-length vector. Count- and size-based features use
+the transformation $\log(1+x)$ so that extremely large values do not dominate
+the model while the ordering of observations is preserved. The hour of day is
+represented using sine and cosine transformations. This makes midnight close
+to the hours immediately before and after it rather than treating the time of
+day as a simple linear value. The resulting vector is passed to the behavioral
+model.
+
+\subsection{Context Embedding and Hugging Face Model Role}
+The second branch processes a sanitized summary of the traffic. It is passed
+to the pretrained \modelname{} model, and
+the output is a 384-dimensional embedding
+\cite{reimers2019sentencebert,hfminilm}. This model is used as a feature
+extractor rather than a classifier. The complete request body is not
+inspected; only complementary contextual information is extracted. The
+specific anomaly detection is performed in the next step.
+
+The \modelname{} model runs on a CPU and
+does not require a GPU. It produces 384-dimensional embeddings and is
+lightweight and freely available for local use. It is a pretrained feature
+extractor, whereas the API-traffic anomaly detection is performed by
+Isolation Forest models trained on the project's generated traffic data
+\cite{liu2008isolation}.
+
+\subsection{Isolation Forest Models}
+Isolation Forest is an unsupervised algorithm used to flag unusual
+observations without labeling every attack type in advance. It learns general
+patterns of normal traffic and isolates unusual data points after a few
+random splits. Each tree repeatedly splits the data using randomly selected
+features such as response size and error rate. During detection, the model
+compares traffic against the learned patterns. It produces a score; a higher
+score indicates that the observation is closer to normal behavior, while a
+lower score indicates more anomalous behavior
+\cite{liu2008isolation,sklearnisolation}. In the implementation, the
+scikit-learn \texttt{IsolationForest} \texttt{decision\_function} is used to
+obtain this score.
+
+The prototype uses two Isolation Forest models:
+\begin{enumerate}
+  \item a behavioral model trained on numeric features; and
+  \item a semantic model trained on embeddings generated by the Hugging Face
+  model.
+\end{enumerate}
+
+\subsection{Profile-Specific Behavioral Models}
+A single baseline is not necessarily appropriate for every type of API user.
+For example, a service account may legitimately generate hundreds of requests
+per minute, while the same rate may be unusual for a consumer account. To
+address this difference, the prototype trains separate behavioral detectors
+for consumer, employee, and service traffic. During inference, the detector
+selects the model associated with the recorded client profile. If no matching
+profile exists, it falls back to a global behavioral model. The semantic
+detector is shared across profiles.
+
+\subsection{Score Combination and Threshold}
+The decision layer combines the behavioral and semantic detector outputs and
+applies a threshold. The combined score is
+\begin{equation}
+  S = S_{\mathrm{behavior}} + \lambda S_{\mathrm{semantic}},
+  \label{eq:ml-score}
+\end{equation}
+where $S_{\mathrm{behavior}}$ is the behavioral score,
+$S_{\mathrm{semantic}}$ is the semantic score, and $\lambda$ is the semantic
+weight. The combined score is then compared with the decision threshold
+$\tau$:
+\begin{equation}
+  \begin{cases}
+    S \geq \tau & \text{normal traffic},\\
+    S < \tau & \text{anomalous traffic}.
+  \end{cases}
+  \label{eq:ml-threshold}
+\end{equation}
+The semantic weight is selected with the validation dataset; the evaluation
+dataset is not used during this tuning process.
+
+\subsection{Runtime Inference}
+The implementation uses a reusable \texttt{MLAnomalyDetector} class. During
+inference, it receives a traffic window, selects the appropriate behavioral
+model based on the client profile, performs feature processing and embedding
+generation, and combines the resulting scores according to the decision
+policy. It returns the classification status, score, reason code, model
+version, behavioral score, and semantic score. Machine-learning anomalies are
+marked for review rather than blocked in the current prototype. This reduces
+the risk of false positives blocking legitimate requests.
+
+\subsection{Model Training}
+The detector trains two global Isolation Forest models: a behavioral model
+based on numeric traffic features and a semantic model based on text
+embeddings. It also trains separate behavioral models for the consumer,
+employee, and service profiles. All models are trained using normal traffic
+only, so the training set contains no labeled anomalies.
+
+The synthetic traffic generator uses a fixed random seed of 42 to make the
+dataset reproducible. The training set contains 1,000 normal traffic windows:
+636 consumer windows, 231 employee windows, and 133 service windows. The
+Isolation Forest models use 200 estimators, a contamination value of 0.05,
+and random state 42. These settings are kept constant for the behavioral and
+semantic models.
+
+\section{Rule-Based Detection}
+The rule-based detector is the first box that the request passes through. It
+examines the normalized request attributes, such as the path, query string,
+and body. The code compares these values against regular expression patterns
+that contain known violation syntax, such as SQL keywords and comment
+operators, script tags associated with cross-site scripting, directory
+traversal sequences, malformed requests, and disallowed methods or routes.
+Examples include:
+\begin{itemize}
+    \item SQL injection: \texttt{UNION SELECT}, Boolean conditions, SQL comment operators
+    \item Cross-site scripting: \texttt{<script>} tags and event handlers
+    \item Path traversal: \texttt{../} and encoded traversal patterns
+    \item Malformed requests: invalid or disallowed methods/routes
+\end{itemize}
+
+The rule-based detection precedes the machine-learning evaluation because it
+takes less time to rule out a decision about a known malicious pattern in the
+payload, as it doesn't have the machine-learning model's computational overhead.
+So, if it blocks a particular request, the request does not have to go through
+the slower machine-learning model. If no rule matches, the request can continue
+to the machine-learning detector, which is used to identify potentially malicious
+signatures. This particular ordering also keeps the policing very fast.
+
+Rules are applied to the normalized data rather than raw requests. The
+normalizer masks personally identifiable information, credentials, cookies,
+etc., before the detector receives the record. This reduces the input size
+for the detector and the amount of information retained in the logs, while
+addressing security issues.
+
+Note that this detector suffers from insufficient coverage of regular
+expression patterns. A malicious request that slightly misses the pattern can
+still wreak havoc. On the other hand, maintaining a larger rule set is
+computationally expensive, so we included the patterns most such requests use.
+
+\section{Threat Model and Security Requirements}
+The threat model assumes a malicious client sending requests to a protected
+API. The client can attempt SQL injection, cross-site scripting, path
+traversal, credential abuse, route discovery, or excessive request generation.
+The reasons could include obtaining information it is not privy to, crashing
+the API service, etc. The attacker could also change the request syntax to
+avoid a simple signature, or generate traffic that looks normal when seen one
+request at a time. The protected API, gateway source code, and model artifacts
+are assumed to be trustworthy, while network requests and client-field data
+are not.
+
+The gateway has four main security requirements. First, it must validate and
+normalize incoming requests. Second, it must detect known malicious request
+patterns using defined rules. Third, it must identify bizarre aggregate
+behavior that is not covered by a regular expression pattern. Fourth, without
+storing unnecessary secrets, it must produce a decision: allow, block, or
+review \cite{nist80053}.
+
+The protected assets include API endpoints, authentication services, databases,
+and the sensitive information handled by those services. The gateway is also
+required to preserve availability by limiting resource-exhaustion behavior and
+to support accountability through consistent, privacy-aware audit records.
+
+The processing sequence is as follows. The gateway receives a request, records
+a start time, authenticates the client, validates endpoint fields, and creates
+a bounded request for detection. An audit event stores the request identifier,
+timestamp, method, route template, decision, downstream status, detector
+classification, reason code, bounded latency, and an optional irreversible
+correlation identifier. It does not store authorization headers, cookies,
+passwords, API keys, access tokens, complete request bodies, or raw uploaded
+files. These choices reduce the repercussions of an audit-store compromise
+and support privacy-aware operations \cite{nistprivacy}.
 
 For a request $r$, let $D(r)$ be the detector result and $P(D(r))$ the policy
-decision. A simple threshold model can be represented as
+decision. A simple threshold model can be described as follows:
 \begin{equation}
-  P(D(r)) =
-  \begin{cases}
-    \text{block}, & s(r) \geq \tau,\\
-    \text{allow}, & s(r) < \tau,
-  \end{cases}
-  \label{eq:threshold}
+ P(D(r)) =
+ \begin{cases}
+   \text{block},  & \text{rule match},\\
+   \text{allow},  & \text{no rule match and } s(r) \geq \tau,\\
+   \text{review}, & \text{no rule match and } s(r) < \tau,
+ \end{cases}
+ \label{eq:threshold}
 \end{equation}
-where $s(r)$ is a detector score and $\tau$ is a configured threshold. A
-production implementation may add rule precedence, endpoint-specific policy,
-or an analyst review path. The equation is included as a compact description
-of the decision concept rather than as a claim about final project results.
+where $s(r)$ is the combined anomaly-detector score when a traffic window is
+evaluated and $\tau$ is the threshold selected during validation. A rule match takes priority over
+the statistical score given by the machine-learning algorithm. An analyst must
+review the requests marked as potential anomalies by the model.
 
-\begin{table}[!t]
-\caption{Illustrative Gateway Measurements}
-\label{tab:metrics}
+Table~\ref{tab:threat-requirements} summarizes the primary threats, their
+potential impacts, and the corresponding gateway requirements.
+
+\begin{table*}[!t]
+\caption{Threat Model and Security Requirements}
+\label{tab:threat-requirements}
 \centering
-\begin{tabular}{@{}lll@{}}
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{@{}p{0.18\textwidth}p{0.22\textwidth}p{0.28\textwidth}p{0.22\textwidth}@{}}
 \toprule
-Metric & Purpose & Example target \\
+Threat & Target/asset & Potential impact & Gateway requirement \\
 \midrule
-P50 latency & Typical overhead & $<10$ ms \\
-P95 latency & Tail overhead & $<50$ ms \\
-Throughput & Capacity & $>500$ req/s \\
-False-positive rate & User impact & $<2\%$ \\
+SQL injection & Database/API & Unauthorized data access & Pattern detection \\
+XSS & Client/browser & Script execution & Payload inspection \\
+Credential abuse & Authentication endpoint & Account compromise & Behavioral monitoring \\
+Excessive requests & API service & Resource exhaustion & Traffic-rate analysis \\
+Route discovery & API surface & Endpoint enumeration & Route monitoring \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\section{Evaluation Methodology}
+The detector uses separate training, validation, and evaluation datasets. The
+training set contains 1,000 normal windows and is used to learn normal
+behavior. The validation set contains 300 windows: 150 normal and 150
+anomalous. It is used to tune the semantic weight and decision threshold. The
+evaluation set contains another 300 windows: 150 normal and 150 anomalous. It
+is used only to measure final performance; the model does not learn from this
+set.
+
+The 150 anomalous validation and evaluation windows are divided among five
+scenarios: 30 high-volume API-access windows, 30 credential-abuse windows, 30
+suspicious data-export windows, 30 route-spraying windows, and 30
+slow-exfiltration windows.
+
+\subsection{Validation and Decision-Policy Tuning}
+For each validation window, the detector calculates a behavioral score and a
+semantic score. It tests semantic weights from 0.0 to 1.0 in increments of
+0.05. For each weight, it tests 401 candidate thresholds between the minimum
+and maximum combined validation scores. A window is classified as anomalous
+when its combined score is below the selected threshold. Candidate
+configurations are ranked using accuracy, F1-score, and recall. The selected
+semantic weight and threshold are saved in the model artifact and reused for
+evaluation and runtime inference.
+
+The selected validation configuration is:
+\begin{itemize}
+  \item semantic weight: 0.15;
+  \item decision threshold: 0.0085;
+  \item validation accuracy: 94.33\%;
+  \item validation precision: 94.04\%;
+  \item validation recall: 94.67\%; and
+  \item validation F1-score: 94.35\%.
+\end{itemize}
+
+\subsection{Evaluation Results}
+During evaluation, the detector selects the behavioral model associated with
+each traffic profile, transforms the traffic window into numeric and semantic
+features, applies both Isolation Forest models, and uses the fixed semantic
+weight and threshold selected during validation. The evaluation script
+calculates accuracy, precision, recall, F1-score, and a confusion matrix.
+
+Using rows for actual classes and columns for predicted classes, the confusion
+matrix is shown in Table~\ref{tab:confusion}.
+\begin{table}[!t]
+\caption{Evaluation Confusion Matrix}
+\label{tab:confusion}
+\centering
+\begin{tabular}{@{}lrr@{}}
+\toprule
+ & Predicted normal & Predicted anomaly \\
+\midrule
+Actual normal & 136 & 14 \\
+Actual anomaly & 6 & 144 \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\section{Evaluation Methodology}
-Evaluation should use versioned synthetic data and authorized test traffic.
-The benign portion should represent ordinary endpoint usage, while the test
-portion should contain controlled examples of malformed requests and policy
-violations. Each run should record the detector configuration, threshold,
-model version, hardware, dataset composition, and known limitations. This
-documentation makes comparisons more meaningful and avoids presenting a single
-number without context.
-
-The primary performance measures are gateway-added latency at the 50th, 95th,
-and 99th percentiles, throughput, CPU utilization, memory utilization, and
-audit-write outcomes. Detection quality is summarized with true positives,
-false positives, true negatives, and false negatives. Precision and recall are
-defined as
+The 136 normal windows correctly classified as normal are true negatives. The
+14 normal windows incorrectly flagged as anomalous are false positives. The 6
+anomalous windows classified as normal are false negatives, and the 144
+anomalous windows correctly detected are true positives. The resulting
+metrics are 93.33\% accuracy, 91.14\% precision, 96.00\% recall, and 93.51\%
+F1-score. The false-positive and false-negative rates are 9.33\% and 4.00\%,
+respectively. Precision and recall are defined as
 \begin{equation}
   \text{precision}=\frac{TP}{TP+FP}, \qquad
   \text{recall}=\frac{TP}{TP+FN}.
   \label{eq:quality}
 \end{equation}
 
-The following placeholder text should be replaced by the group's measured
-results. Lorem ipsum dolor sit amet, consectetur adipiscing elit. Integer
-vehicula, justo at feugiat posuere, neque turpis volutpat erat, at elementum
-libero nibh sed nunc. Curabitur non sem vel arcu tincidunt consequat. Donec
-tempor, massa vitae dignissim commodo, justo urna malesuada lectus, at posuere
-magna lectus non nibh. These sentences are deliberately generic and should not
-be interpreted as empirical evidence.
+\subsection{Results and Interpretation}
+Table~\ref{tab:dataset-splits} summarizes the datasets used by the detector.
+The evaluation set remains separate from both training and validation so that
+the reported results are not directly used to tune the model.
 
-\section{Implementation Considerations}
-The prototype uses a Python web service and a relational database for
-structured audit records. Containerized local development makes it possible to
-run the gateway and database with repeatable configuration. Runtime settings
-such as credentials, thresholds, and model parameters should be supplied
-through the deployment environment rather than embedded in source code.
+\begin{table}[!t]
+\caption{Dataset Composition and Purpose}
+\label{tab:dataset-splits}
+\centering
+\begin{tabular}{@{}lrrl@{}}
+\toprule
+Dataset & Normal & Anomalous & Purpose \\
+\midrule
+Training & 1,000 & 0 & Learn normal behavior \\
+Validation & 150 & 150 & Tune threshold and weight \\
+Evaluation & 150 & 150 & Measure final performance \\
+\bottomrule
+\end{tabular}
+\end{table}
 
-\subsection{Deployment Configuration}
-Configuration should be provided at runtime and reviewed separately from the
-application source. This subsection demonstrates the expected IEEE heading
-hierarchy.
+The model correctly recognized 144 anomalous windows and 136 normal windows.
+Six anomalous windows were missed, producing a false-negative rate of 4.00\%.
+Fourteen normal windows were incorrectly flagged as anomalous, producing a
+false-positive rate of 9.33\%. Although these results show that most of the
+synthetic anomalies were detected, they also demonstrate that an anomaly
+detector cannot perfectly classify every behavior in a given scenario.
 
-\subsubsection{Local Development}
-Local development uses repeatable container configuration and synthetic data.
-This subsubsection demonstrates a third-level heading. Replace this placeholder
-text with the team's actual setup and experimental procedure.
+False positives may create unnecessary investigation work for security staff
+and could disrupt legitimate API usage if machine-learning decisions were
+automatically enforced as blocks. In the current prototype, machine-learning
+anomalies are therefore marked for review rather than blocked. This policy
+reduces the operational impact of false positives, but it does not change the
+measured false-positive rate.
 
-Failure behavior is part of the security design. Malformed requests fail
-validation and are not forwarded. Deterministic rule matches produce a block
-decision. Detector timeouts and dependency failures follow an explicit policy
-and are observable as operational events. An audit-store interruption must not
-silently change a blocked request into an allowed request or cause credentials
-to be written to fallback logs.
+The sub-model results provide additional insight into the contribution of the
+two feature representations. The semantic model achieved 84.25\% precision,
+71.33\% recall, and a 77.26\% F1-score on the current test data. The combined
+model did not outperform the individual behavioral and semantic models in
+every metric. In this experiment, the numerical traffic features appeared to
+be more informative than the semantic features for identifying the generated
+anomalies.
 
-Lorem ipsum dolor sit amet, consectetur adipiscing elit. Praesent consequat
-diam non est gravida, at tincidunt mi faucibus. Suspendisse potenti. Aenean
-porta, nibh vitae consequat laoreet, justo massa lacinia eros, in efficitur
-libero neque sit amet dolor. Sed vulputate sem at augue commodo, in fermentum
-libero cursus. The placeholder paragraph illustrates the expected density of
-body text and can be replaced with implementation details, screenshots, or
-experiment observations.
+These results are based on synthetic data generated from one normal profile
+distribution and five anomaly scenarios. The validation and evaluation sets
+also contain equal numbers of normal and anomalous windows, whereas real API
+traffic is likely to contain far fewer anomalies. Precision and false-positive
+rates may therefore change under deployment conditions. Additional evaluation
+with live or representative traffic, more varied anomaly types, and
+imbalanced class distributions is needed to assess generalizability.
 
-\section{Limitations and Future Work}
-The gateway is an experimental security control and does not replace secure
-application authorization, network controls, or independently validated
-production defenses. A detector can miss novel behavior, and an aggressive
-threshold can reject legitimate requests. Evaluation data may also fail to
-represent traffic encountered after deployment. These limitations should be
-reported alongside any performance or accuracy claim.
+\section{System Implementation and Deployment}
+The API security gateway serves as the main entry point for client requests and is
+implemented using FastAPI. Its endpoints provide a basis for inspection and
+verification. The health endpoint confirms if the gateway is running, the status
+endpoint provides information about application state, and the inspect endpoint is used to
+accept the incoming request for further analysis. These requests are then
+forwarded to requests processing, rule-based detection and machine learning
+detection stages. Once the request passes through these stages it gets stored
+into PostgreSQL database in the format of sanitized events to display audit
+reports on the security dashboard.
 
-Future work includes endpoint-aware baselines, drift monitoring, stronger
-configuration validation, a controlled analyst-review workflow, and a more
-systematic comparison of rule and statistical detectors. The project can also
-measure the operational cost of audit persistence and test recovery behavior
-under dependency failures. Lorem ipsum dolor sit amet, consectetur adipiscing
-elit. Aliquam erat volutpat. Morbi in lorem sit amet elit accumsan consequat.
+To avoid a single point of failure, these application components are containerized
+into individual containers making components independent of each other. The
+gateway container runs the FastAPI application which simulates a test
+scenario. The model initialization container contains both rule-based and
+Hugging Face machine learning detectors. PostgreSQL container contains
+database services and sanitized events for audit reports. The hugging face ML
+model uses the CPU version of PyTorch to allow the system to run without a
+dedicated GPU \cite{pytorchdocs}. Upon startup Docker Compose initializes the required
+components, starts the model environment and launches the database and cleans
+the resources upon stopping the container \cite{dockerdocs}.
+
+Synthetic request data is used to create test case scenarios for possible
+attacks; the generated data is used to train the anomaly detection model
+after which an approximate threshold is adjusted. It is adjusted as the model
+becomes more intelligent after training on a vast dataset, eventually
+increasing the accuracy of the result. These artifacts are saved to reuse
+which reduces the efforts of retraining the model each time a container is
+started. This reduces startup time and provides more consistent detection
+behavior.
+
+A containerized database receives connection details through environment
+configurations rather than hardcoding it into the application. This reduces
+security risk and supports scalability. Connection and configuration settings
+can be changed across testing, development or production environments.
+PostgreSQL configuration allowed audit events, detection results and security
+incidents to be stored permanently \cite{postgresdocs}. The dashboard retrieves the data and
+provides the intelligent visual representation of events.
+
+Database connection details are stored in an environment configuration file
+and supplied during the architecture deployment. The database credentials in
+an open file can be easily targeted for possible attack, storing it in the
+config file creates a safeguard against it.
+
+\section{Dashboard and Operational Workflow}
+The dashboard displays an overview of incoming request volume, blocked requests,
+detected anomalies, active incidents and detection analysis. It displays a
+consolidated picture of system health and security status. The security team
+benefits from this dashboard to review current system conditions and prioritize
+troubleshooting based on detection analysis, without examining the requests
+manually. By presenting this information in one place, the dashboard supports
+faster identification, analysis, monitoring and troubleshooting of the
+incoming traffic. The request playground offers practical use cases to test
+the different scenarios. When the user selects the High volume API request
+scenario, the application generates a predefined number of requests and saves
+the effort to generate each request manually. Generated requests are then sent
+through the same gateway endpoint for regular inspection to follow the further
+inspection steps. A safe request is allowed to connect to the API; known threats
+are blocked, and requests with unusual behavior are sent for further review.
+These events are stored in a database and displayed on the dashboard with
+detailed analysis.
+
+The system health section provides a detailed report of the availability of the
+gateway, the status of both detection models, and the database status. These indicators
+help ensure that security decisions were not manipulated by defective systems.
+As a result, the dashboard supports both monitoring and troubleshooting at the
+same time.
+
+The system health component provides an overview of the operational status of
+the API Security Gateway and its supporting services. Gateway health indicates
+whether the request-processing layer is available and able to receive and
+analyze incoming requests. The rule engine status confirms that signature-based
+detection rules are loaded and functioning correctly. The deployed
+machine-learning model version is displayed to support model identification,
+reproducibility, and maintenance. In addition, the status of the Hugging Face
+model is monitored to indicate whether the external model service is available
+for request analysis. PostgreSQL status is also included to show the
+availability of the database container and its connection readiness. Together,
+these indicators help administrators identify service failures, unavailable
+dependencies, and potential issues that may affect security monitoring and
+request processing.
+
+\section{Security Analysis}
+When efforts are made to enhance security before traffic reaches the secured
+API, careful consideration is required to secure this gateway. Numerous API
+requests contain sensitive data such as user credentials; this information is
+normalized to sanitize the event data and avoid unnecessary storage of
+confidential values. The gateway system uses relevant data instead of sensitive
+information to avoid accidental breaches. Docker separates the gateway components and reports the health of
+each component to the dashboard. If any component goes down the efficiency of
+the gateway declines, as does the risk of misinterpreting requests
+increases. Machine learning models require sufficient time and resources to
+train, and it can produce incorrect results in early stages of training. As
+the training dataset grows, the model becomes intelligent and increases
+efficiency. However, the risks of false positives and false negatives remain.
+Hence, continuous monitoring, periodic maintenance, rule-directory updates, and
+timely vulnerability fixes become essential to avoid potential
+failure of the system.
+
+\section{Limitations}
+The prototype gateway is an experimental security measure that can help but
+not replace other systems such as authorization, network controls, secure
+coding, or other independent production defense systems or mechanisms. The
+rule detector can miss attacks that are not covered in the regular expressions
+used in the codebase. The machine-learning detector can miss novel behavior
+outside of its training data or flag benign requests \cite{sommer2010outside}.
+
+All the normal, evaluation, and validation data are synthetic rather than live
+traffic encountered by enterprises. They are useful as a first step, but they
+don’t include all the kinds of user behaviors and attack strategies seen in
+practice. The current hardcoded threshold may also require automatic tuning
+if the gateway is to be used in a broader scenario. Also, the data used for
+training could have been much larger.
+
+The gateway, for now, reports machine-learning anomalies for review rather
+than automatically blocking them. This was done to not upset legitimate users
+and upset the employees on the nightly on-call duty. Basically, we treated
+false positives by assuming that the on-call analysts would be there to save
+the day at the expense of the company’s financial resources.
+
+These limitations also affect how the reported metrics should be interpreted.
+The evaluation measures performance on the selected synthetic scenarios but
+not resilience to unseen attack strategies. A production deployment with live
+traffic would therefore require continuous monitoring, periodic threshold tuning,
+and additional testing using some benign and malicious requests.
+
+\section{Future Work}
+Future development will focus on improving gateway security and decision
+efficiency. The first priority in this effort should be to improve the health
+analysis of the overall system by further distributing it into containerized
+services. In order to reduce the risk of a single point of failure,
+microservices architecture turns out to be effective. It also helps to recover
+services independently without impacting whole systems or other services.
+Kubernetes or ECS can be implemented to make it highly available. Even if one
+node becomes unhealthy, ECS spins up an alternate node to keep the service up
+and reduce downtime for developers to troubleshoot the unhealthy node. As the
+user count increases, the need for additional resources increases. This can be
+handled by increasing the number of nodes along with a load balancer to equally
+distribute the incoming requests amongst existing nodes. ALB integration with
+lambda also helps to automatically spin up and spin down the nodes as per the
+load.
+
+Additional future work will focus on improving gateway security and decision
+efficiency. The machine-learning model needs a large dataset to train on, and
+once it starts producing trustworthy output it can be made live to face real
+incoming traffic. Then scalability and reliability of the system will come
+into picture and with TOGAF principles the system needs to train to handle the
+actual production workload. This system needs to integrate with the incident
+response tool, for slack or outlook alerts and for incidents PagerDuty. A
+reliable platform like AWS cloud to host the services, database and load
+balancing will smoothen the process. Integration with other systems will open
+further scope for development and expansion.
 
 \section{Conclusion}
-This paper described an IEEE-style placeholder report for an API security and
-anomaly detection gateway. The central design separates request handling,
-normalization, detection, policy, and audit persistence. That separation makes
-the system easier to test and allows future detector implementations without
-changing the transport contract. The final submission should replace the
-placeholder prose with the team's authorship, implementation evidence,
-measurements, and discussion of limitations.
+This paper presented a hybrid API security gateway on the server side that
+combines rule-based and machine-learning-based detection of malicious client
+requests. The rule detector provides fast, explainable decisions based on
+regex patterns, while the Hugging Face model produces a semantic score and
+the Isolation Forest provides a behavioral score after evaluating traffic
+metadata. The combined score is compared against a configured threshold, and
+the gateway produces an ‘allow,’ ‘review,’ or ‘block’ decision. Audit log persistence,
+dashboard monitoring, and decision policy
+make the process observable to the analyst, who has to review the request
+further in case the decision is ‘review’ and not ‘allow’ or ‘block.’
 
-\section*{Acknowledgment}
-The authors may use this section to acknowledge instructors, teammates, or
-resources that supported the project.
+The model evaluation established the following reproducible metrics using
+synthetic traffic. The detector achieved 93.33\% accuracy, 91.14\% precision,
+96.00\% recall, and a 93.51\% F1-score on the evaluation set, which was
+designed with common request syntaxes in mind. These results indicate that
+this design can identify several malicious traffic patterns, but it does not
+establish real-world preparedness. Broader attack coverage, threshold
+monitoring, and operational testing are required before the proposed gateway
+can be used in production.
+
+Overall, the API gateway prototype demonstrates how a fast rule layer and a
+behavioral machine-learning layer can complement one another in finding malicious
+request payloads. The rule layer handles known attacks with an
+explainable block decision, while the model adds context for traffic that requires
+further review by a human analyst. The next step is to validate the pipeline with
+broader, real-world traffic and monitor its decisions before considering automated
+policing of machine-learning anomalies.
+
+\section*{Code Availability}
+The source code and deployment configuration for this project are available at:
+\url{https://github.com/apmahajan98/api-security-gateway}
+
+\section*{Acknowledgement}
+The authors thank Prof. Mark Ammar Rayes, the instructor of CMPE 272 Section 1
+at San José State University, for his guidance and for his interest in our
+project. They further acknowledge the open-source communities working on
+FastAPI, PostgreSQL, Docker, PyTorch, Hugging Face, and scikit-learn for
+providing the tools used in the GitHub repository.
 
 \bibliographystyle{IEEEtran}
 \bibliography{references}
